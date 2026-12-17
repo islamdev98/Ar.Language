@@ -21,8 +21,10 @@ if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
 from ar_lang.cli import _runtime_namespace  # noqa: E402
+from ar_lang.bytecode import compile_module  # noqa: E402
 from ar_lang.codegen import generate  # noqa: E402
 from ar_lang.frontend import analyze_source  # noqa: E402
+from ar_lang.vm import VM  # noqa: E402
 
 CONFORMANCE_DIR = os.path.join(ROOT, "tests", "conformance")
 VALID_DIR = os.path.join(CONFORMANCE_DIR, "valid")
@@ -77,6 +79,28 @@ class ConformanceValidTests(unittest.TestCase):
                         os.chdir(old_cwd)
                 actual = _norm(buf.getvalue())
                 self.assertEqual(actual, expected)
+
+    def test_valid_programs_vm(self):
+        files = sorted(glob.glob(os.path.join(VALID_DIR, "*.ar")))
+        for path in files:
+            name = os.path.basename(path)
+            with self.subTest(case=name):
+                source = _read(path)
+                result = analyze_source(source, path)
+                self.assertTrue(result.ok, f"فشل التحليل في {name}")
+                expected_path = os.path.splitext(path)[0] + ".out"
+                expected = _norm(_read(expected_path))
+                code = compile_module(result.module, name=name)
+                buf = io.StringIO()
+                old_cwd = os.getcwd()
+                with tempfile.TemporaryDirectory() as tmp:
+                    try:
+                        os.chdir(tmp)
+                        with contextlib.redirect_stdout(buf):
+                            VM(filename=path).run(code)
+                    finally:
+                        os.chdir(old_cwd)
+                self.assertEqual(_norm(buf.getvalue()), expected)
 
 
 class ConformanceInvalidTests(unittest.TestCase):

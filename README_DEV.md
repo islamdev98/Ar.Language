@@ -18,6 +18,7 @@ A:\Ar.Language\
 │   ├── grammar.ebnf         # الصياغة الكاملة (EBNF)
 │   ├── diagnostics.md       # رموز التشخيصات AR1xx/AR2xx/AR3xx
 │   ├── types.md             # نظام الأنواع التدريجي (المرحلة 2)
+│   ├── bytecode.md          # صيغة .arbc ومجموعة تعليمات الـ VM (المرحلة 3)
 │   └── conformance.md       # قواعد اختبارات المطابقة
 ├── src\ar_lang\
 │   ├── __init__.py
@@ -32,6 +33,8 @@ A:\Ar.Language\
 │   ├── typesys.py           # تمثيل الأنواع وقواعد التوافق (Gradual Typing)
 │   ├── typechecker.py       # فاحص الأنواع الساكن (استنتاج + فحص التعليقات)
 │   ├── codegen.py           # مولّد كود Python من AST (Backend المرحلة 1)
+│   ├── bytecode.py          # مترجم AST → bytecode + تسلسل .arbc (المرحلة 3)
+│   ├── vm.py                # الآلة الافتراضية المستقلة (المرحلة 3)
 │   ├── frontend.py          # خط أنابيب التحليل الموحّد (لكل التشخيصات)
 │   ├── translator.py        # واجهة translate/translate_file عبر المسار الجديد
 │   ├── runtime.py           # وقت التشغيل: الدوال المدمجة + tkinter + turtle + random + math...
@@ -54,7 +57,8 @@ A:\Ar.Language\
 │   ├── test_ar_lang.py      # اختبارات اللغة الأساسية (15)
 │   ├── test_frontend.py     # lexer/parser/semantic/CLI check (21)
 │   ├── test_types.py        # نظام الأنواع التدريجي (20)
-│   ├── test_conformance.py  # مشغّل اختبارات المطابقة (4)
+│   ├── test_conformance.py  # مشغّل اختبارات المطابقة (5)
+│   ├── test_vm.py           # اختبارات bytecode والـ VM المستقل (17)
 │   ├── conformance\valid\   # حالات صحيحة .ar + .out
 │   ├── conformance\invalid\ # حالات خاطئة .ar + .codes
 │   └── test_ar_editor.py    # اختبارات المحرر (14) — تعمل بدون شاشة
@@ -119,7 +123,7 @@ ar-editor
 ar-editor "projects ( .ar)\calculator.ar"
 ```
 
-### 4) تشغيل الاختبارات (79 اختبارًا)
+### 4) تشغيل الاختبارات (92 اختبارًا)
 
 ```powershell
 # اختبارات اللغة الأساسية
@@ -128,7 +132,10 @@ python -m unittest tests.test_ar_lang -v
 # اختبارات الواجهة الأمامية (lexer/parser/semantic) ونظام الأنواع
 python -m unittest tests.test_frontend tests.test_types -v
 
-# اختبارات المطابقة (conformance)
+# اختبارات bytecode والـ VM المستقل
+python -m unittest tests.test_vm -v
+
+# اختبارات المطابقة (conformance) — تشمل مسار Python ومسار الـ VM
 python -m unittest tests.test_conformance -v
 
 # اختبارات المحرر فقط (تعمل في وضع بدون شاشة)
@@ -154,11 +161,19 @@ python ar.py run "projects ( .ar)\calculator.ar"
 python ar.py run calculator.arbc
 ```
 
-الإصدار الأول من الـ VM يدعم القيم الأساسية، القوائم/القواميس/المجموعات،
-الإسناد، العمليات، الشروط، الحلقات، الدوال والقيم الافتراضية، الأصناف والطرق،
-الاستيراد، و`f-strings`. ما زالت `try/except` و`with` وcomprehensions والجمل
-غير المتزامنة محجوزة للتوسعة التالية؛ يظل أمر `compile` متاحًا لتحويل هذه
-الصياغات إلى Python في أثناء الانتقال.
+الإصدار الحالي من الـ VM يدعم: القيم الأساسية، القوائم/القواميس/المجموعات
+والتفكيك النجمي، الإسناد المركّب (بتقييم الهدف مرة واحدة)، العمليات
+والمقارنات المتسلسلة، الشروط، الحلقات مع `وإلا` و`break/continue` عبر
+`try/finally` و`with`، الدوال (القيم الافتراضية، `*args`، `**kwargs`،
+kwonly، الإغلاقات، decorators)، الأصناف والطرق والوراثة، الاستيراد
+(بما فيه `*`)، `try/except/else/finally` المتداخلة، `with` متعدد العناصر
+مع كتم الاستثناءات، تعبيرات الفهم (list/set/dict) والمولّدات الكسولة،
+و`f-strings`. التفاصيل الكاملة في `docs/spec/bytecode.md`.
+
+القيود المتبقية: `async/await` و`lambda` و`global/nonlocal` و`yield` كجملة
+دالة غير مدعومة (بينما `GeneratorExp` مدعوم)، و`FSTRING` تُقيَّم مرجعيًا
+عبر نطاق الإطار، ووسائط الصنف (`metaclass`) غير مدعومة. يظل أمر `compile`
+متاحًا لتحويل المصدر إلى Python عند الحاجة.
 
 ### 5) بناء ملفات تنفيذية (.exe) بـ PyInstaller (اختياري)
 
@@ -190,7 +205,7 @@ pyinstaller --noconfirm --clean --onedir --windowed --name "AR_Editor" `
 
 ---
 
-## ⚙️ كيف يعمل المترجم؟ (المرحلة 1 + 2)
+## ⚙️ كيف يعمل المترجم؟ (المراحل 1 + 2 + 3)
 
 المترجم لم يعد يستبدل كلمات داخل كود Python مباشرة؛ أصبح له خط أنابيب مستقل:
 
@@ -201,9 +216,15 @@ pyinstaller --noconfirm --clean --onedir --windowed --name "AR_Editor" `
   → parser.py (AST مستقل في ast_nodes.py مع Span لكل عقدة)
   → semantic.py (نطاقات، أسماء غير معرّفة مع اقتراحات، return/break/continue/yield)
   → typechecker.py + typesys.py (نظام أنواع تدريجي عربي، AR3xx)
-  → codegen.py (توليد كود Python مكافئ كـ Backend مؤقت)
-  → runtime.py (الدوال العربية والمكتبات + واجهات tkinter/turtle)
+  ├─ ar run   → bytecode.py (AST → bytecode + .arbc) → vm.py (تنفيذ مستقل)
+  └─ ar compile → codegen.py (توليد كود Python مكافئ) → runtime.py
 ```
+
+- **`ar run`** ينفّذ عبر `AST → bytecode → VM` دون توليد Python.
+- **`ar compile`** يصدّر Python عبر `codegen.py` للتوافق مع المحرر والأدوات.
+- **`runtime.py`** يُحقن في مساحة أسماء البرنامج ويضيف أسماء عربية إلى
+  موديولات `tkinter` / `random` / `math` / `time` / `turtle`، ويستدعيه الـ VM
+  كجسر للمكتبة القياسية والواجهات.
 
 1. **التطبيع** يُطبَّق فقط عند مطابقة الكلمات المحجوزة؛ أسماء المتغيرات التي يكتبها
    المستخدم تبقى كما هي (`قيمه` ≠ `قيمة`).
@@ -218,10 +239,14 @@ pyinstaller --noconfirm --clean --onedir --windowed --name "AR_Editor" `
 5. **فاحص الأنواع التدريجي** اختياري التعليقات: `س: عدد = 5` و
    `دالة جمع(أ: عدد, ب: عدد) -> عدد:`؛ يستنتج الأنواع للكود غير المعلَّم ويعتبر
    `أي` متوافقًا مع كل شيء. التفاصيل في `docs/spec/types.md`.
-6. **codegen** يولّد Python مع الحفاظ على الأسماء العربية، ويحوّل طرق مثل `.أضف()`
+6. **codegen** (لمسار `compile`) يولّد Python مع الحفاظ على الأسماء العربية، ويحوّل طرق مثل `.أضف()`
    و`.احصل()` ووسائط الواجهات عبر `ATTR_MAP` / `KWARG_NAMES`، ويضيف
    `from __future__ import annotations` عند وجود تعليقات نوع.
-7. **runtime.py** يُحقن في مساحة أسماء البرنامج ويضيف أسماء عربية إلى موديولات
+7. **bytecode + VM** (لمسار `run`): `bytecode.py` يحوّل AST إلى تعليمات مكدس
+   قابلة للتسلسل بصيغة `.arbc` (JSON)، و`vm.py` ينفّذها بإطارات نطاق وكتل
+   استثناءات/`with`/`finally` دون `exec` لمصدر Python. راجع
+   `docs/spec/bytecode.md`.
+8. **runtime.py** يُحقن في مساحة أسماء البرنامج ويضيف أسماء عربية إلى موديولات
    `tkinter` / `random` / `math` / `time` / `turtle`.
 
 > `translator.translate` ما زالت الواجهة المتوافقة القديمة، لكنها الآن تستدعي
@@ -233,6 +258,7 @@ pyinstaller --noconfirm --clean --onedir --windowed --name "AR_Editor" `
 - `docs/spec/grammar.ebnf` — الصياغة الكاملة.
 - `docs/spec/diagnostics.md` — كل رموز التشخيصات ومعانيها.
 - `docs/spec/types.md` — نظام الأنواع التدريجي وقواعده.
+- `docs/spec/bytecode.md` — صيغة `.arbc` ومجموعة تعليمات الـ VM والقيود.
 - `docs/spec/conformance.md` — بنية اختبارات المطابقة.
 
 ---
@@ -264,7 +290,8 @@ pyinstaller --noconfirm --clean --onedir --windowed --name "AR_Editor" `
   (مع الحفاظ على توافق كل مشاريع `.ar` التسعة والاختبارات القديمة).
 - [x] **المرحلة 2 — نظام أنواع تدريجي**: أنواع عربية (`عدد`, `نص`, `قائمة[T]`, ...) وفحص ساكن
   برموز `AR3xx` مع استنتاج تلقائي للكود غير المعلَّم.
-- [ ] **مفسّر/VM مستقل**: حاليًا الـ Backend يولّد Python؛ يمكن لاحقًا تنفيذ AST مباشرة.
+- [x] **مفسّر/VM مستقل (المرحلة 3)**: `AST → bytecode → VM` لتنفيذ `ar run`، وحفظ/تحميل `.arbc`،
+  ودعم الاستثناءات والـ `with` والفهم الضمني والمولّدات الكسولة والديكوريشن والاستيراد.
 - [ ] **دعم `من ... إلي ...` و`كرر` بخطوة** في الحلقات وصياغات عربية إضافية.
 - [ ] **توسعة نظام الأنواع**: توريث الأصناف، Generics متقدمة، lambda/async في الـ parser.
 - [ ] **ربط لوحة المشاكل في المحرر برموز `ARxxx`** من `frontend.analyze_source`.
