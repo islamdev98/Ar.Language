@@ -18,6 +18,8 @@ from . import runtime
 from .diagnostics import Diagnostic, TranslationError
 from .frontend import analyze_file
 from .translator import translate_file
+from .bytecode import CompileError, compile_module, dump as dump_bytecode, load as load_bytecode
+from .vm import ArRuntimeError, VM
 
 
 def _runtime_namespace() -> dict:
@@ -46,31 +48,25 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"الملف غير موجود: {path}", file=sys.stderr)
         return 2
 
-    ok, _ = _validate(path)
-    if not ok:
-        return 1
-
     try:
-        python_source = translate_file(path, add_runtime_import=False)
-    except TranslationError as exc:
-        print(f"خطأ في الترجمة: {exc}", file=sys.stderr)
+        if path.lower().endswith(".arbc"):
+            code = load_bytecode(path)
+        else:
+            ok, result = _validate(path)
+            if not ok:
+                return 1
+            code = compile_module(result.module, name=os.path.basename(path))
+    except (TranslationError, CompileError, ValueError) as exc:
+        print(f"خطأ في بناء bytecode: {exc}", file=sys.stderr)
         return 1
-
-    try:
-        code = compile(python_source, os.path.abspath(path), "exec")
-    except SyntaxError as exc:
-        line = exc.lineno or "?"
-        print(f"خطأ في الصياغة (سطر {line}): {exc.msg}", file=sys.stderr)
-        return 1
-
-    namespace = _runtime_namespace()
-    namespace["__name__"] = "__main__"
-    namespace["__file__"] = os.path.abspath(path)
 
     old_argv = sys.argv
     sys.argv = [path, *args.rest]
     try:
-        exec(code, namespace)
+        VM(filename=os.path.abspath(path)).run(code)
+    except ArRuntimeError as exc:
+        print(f"خطأ وقت التشغيل: {exc}", file=sys.stderr)
+        return 1
     except SystemExit as exc:
         code_val = exc.code
         if code_val is None:
@@ -81,6 +77,26 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
     finally:
         sys.argv = old_argv
+    return 0
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    """يبني ملف bytecode مستقلًا بصيغة .arbc."""
+    path = args.file
+    if not os.path.isfile(path):
+        print(f"الملف غير موجود: {path}", file=sys.stderr)
+        return 2
+    ok, result = _validate(path)
+    if not ok:
+        return 1
+    try:
+        code = compile_module(result.module, name=os.path.basename(path))
+        out = args.output or os.path.splitext(path)[0] + ".arbc"
+        dump_bytecode(code, out)
+    except (CompileError, OSError, ValueError) as exc:
+        print(f"خطأ في بناء bytecode: {exc}", file=sys.stderr)
+        return 1
+    print(f"تم إنشاء: {out}")
     return 0
 
 
@@ -174,6 +190,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("file", help="مسار ملف .ar")
     p_compile.add_argument("-o", "--output", help="مسار ملف Python الناتج")
     p_compile.set_defaults(func=cmd_compile)
+
+    p_build = sub.add_parser("build", help="تحويل ملف .ar إلى bytecode مستقل (.arbc)")
+    p_build.add_argument("file", help="مسار ملف .ar")
+    p_build.add_argument("-o", "--output", help="مسار ملف .arbc الناتج")
+    p_build.set_defaults(func=cmd_build)
 
     p_check = sub.add_parser("check", help="فحص ملفات .ar وعرض الأخطاء والتحذيرات")
     p_check.add_argument("files", nargs="+", help="ملفات .ar المراد فحصها")

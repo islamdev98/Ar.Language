@@ -119,7 +119,7 @@ ar-editor
 ar-editor "projects ( .ar)\calculator.ar"
 ```
 
-### 4) تشغيل الاختبارات (74 اختبارًا)
+### 4) تشغيل الاختبارات (79 اختبارًا)
 
 ```powershell
 # اختبارات اللغة الأساسية
@@ -139,6 +139,26 @@ python -m unittest tests.test_ar_editor -v
 $env:QT_QPA_PLATFORM = "offscreen"
 python -m unittest discover -s tests -v
 ```
+
+### 4.1) بناء وتشغيل bytecode مستقل (`.arbc`)
+
+المسار الافتراضي لـ `ar run` أصبح يمر عبر `AST → bytecode → VM` ولا يولّد
+ملف Python للتنفيذ. يمكن حفظ الـ bytecode وتشغيله لاحقًا:
+
+```powershell
+# بناء ملف قابل للتشغيل بواسطة ar
+python ar.py build "projects ( .ar)\calculator.ar" -o calculator.arbc
+
+# تشغيل المصدر أو الـ bytecode مباشرة
+python ar.py run "projects ( .ar)\calculator.ar"
+python ar.py run calculator.arbc
+```
+
+الإصدار الأول من الـ VM يدعم القيم الأساسية، القوائم/القواميس/المجموعات،
+الإسناد، العمليات، الشروط، الحلقات، الدوال والقيم الافتراضية، الأصناف والطرق،
+الاستيراد، و`f-strings`. ما زالت `try/except` و`with` وcomprehensions والجمل
+غير المتزامنة محجوزة للتوسعة التالية؛ يظل أمر `compile` متاحًا لتحويل هذه
+الصياغات إلى Python في أثناء الانتقال.
 
 ### 5) بناء ملفات تنفيذية (.exe) بـ PyInstaller (اختياري)
 
