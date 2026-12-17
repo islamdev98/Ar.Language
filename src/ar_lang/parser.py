@@ -43,7 +43,7 @@ from .tokens import (
     Token,
 )
 
-_COMPOUND_KEYWORDS = {"if", "while", "for", "def", "class", "try", "with"}
+_COMPOUND_KEYWORDS = {"if", "while", "for", "def", "class", "try", "with", "match"}
 _COMPARE_OPS = {"==", "!=", "<", "<=", ">", ">="}
 _AUG_OPS = {"+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="}
 _SIMPLE_TERMINATORS = {NEWLINE, DEDENT, EOF}
@@ -126,13 +126,19 @@ class Parser:
 
     @staticmethod
     def _is_contextual(tok: Token, *words: str) -> bool:
-        return tok.kind == NAME and normalize_word(tok.text) in words
+        if tok.kind != NAME:
+            return False
+        norm = normalize_word(tok.text)
+        return any(norm == normalize_word(w) for w in words)
 
     @staticmethod
     def _can_start_expr(tok: Token) -> bool:
         if tok.kind in (NUMBER, STRING, NAME):
             return True
-        if tok.kind == KEYWORD and tok.canonical in ("None", "True", "False", "self", "super", "not"):
+        if tok.kind == KEYWORD and tok.canonical in (
+            "None", "True", "False", "self", "super", "not",
+            "yield", "await", "lambda",
+        ):
             return True
         if tok.kind == OP and tok.canonical in ("(", "[", "{", "+", "-", "~", "*", "**"):
             return True
@@ -166,9 +172,11 @@ class Parser:
         tok = self.current
         if tok.kind == OP and tok.canonical == "@":
             return [self.parse_decorated()]
+        if tok.kind == KEYWORD and tok.canonical == "async":
+            return [self.parse_async()]
         if tok.kind == KEYWORD and tok.canonical in _COMPOUND_KEYWORDS:
             return [self.parse_compound()]
-        if tok.kind == KEYWORD and tok.canonical in ("else", "except", "finally", "elif"):
+        if tok.kind == KEYWORD and tok.canonical in ("else", "except", "finally", "elif", "case"):
             self._error(f"'{tok.text}' بدون جملة سابقة مناسبة", code=AR_UNEXPECTED_TOKEN)
         if tok.kind == KEYWORD and tok.canonical == "or":
             self._error(f"'{tok.text}' تُستخدم كـ 'أو إذا' فقط بعد جملة 'اذا'", code=AR_UNEXPECTED_TOKEN)
@@ -204,7 +212,27 @@ class Parser:
             return self.parse_try()
         if tok.canonical == "with":
             return self.parse_with()
+        if tok.canonical == "match":
+            return self.parse_match()
         self._error(f"جملة غير متوقعة: {tok.text}", code=AR_UNEXPECTED_TOKEN)
+
+    def parse_async(self) -> A.Stmt:
+        start = self.current
+        self.advance()  # غير_متزامن
+        if self.check_kw("def"):
+            node = self.parse_def([], is_async=True)
+        elif self.check_kw("for"):
+            node = self.parse_for(is_async=True)
+        elif self.check_kw("with"):
+            node = self.parse_with(is_async=True)
+        else:
+            self._error(
+                "'غير_متزامن' يجب أن تتبعها 'دالة' أو 'لكل' أو 'مع'",
+                tok=self.current,
+                code=AR_EXPECTED_TOKEN,
+            )
+        node.span = Span(start.line, start.col, node.span.end_line, node.span.end_col)
+        return node
 
     def parse_decorated(self) -> A.Stmt:
         decorators: list[A.Expr] = []
@@ -215,7 +243,12 @@ class Parser:
                 self.advance()
             else:
                 self._error("متوقع نهاية سطر بعد الديكوريشن", code=AR_EXPECTED_TOKEN)
-        if self.check_kw("def"):
+        if self.check_kw("async"):
+            self.advance()
+            if not self.check_kw("def"):
+                self._error("الديكوريشن قبل 'غير_متزامن' يجب أن يتبعه 'دالة'", tok=self.current)
+            node = self.parse_def(decorators, is_async=True)
+        elif self.check_kw("def"):
             node = self.parse_def(decorators)
         elif self.check_kw("class"):
             node = self.parse_class(decorators)
@@ -271,12 +304,28 @@ class Parser:
             orelse = self.parse_suite()
         return self._finish(A.While(test=test, body=body, orelse=orelse), start)
 
-    def parse_for(self) -> A.For:
+    def parse_for(self, is_async: bool = False) -> A.For:
         start = self.current
         self.expect_kw("for")
         target = self.parse_for_target_list()
-        self.expect_kw("in", "متوقع الكلمة 'في' بعد متغير التكرار")
-        iter_expr = self.parse_testlist()
+        if self._is_contextual(self.current, "من"):
+            # لكل متغير من بداية إلي نهاية [بخطوة خطوة]:
+            range_start = self.current
+            self.advance()  # من
+            start_expr = self.parse_expr()
+            if not self._is_contextual(self.current, "إلي"):
+                self._error("متوقع 'إلي' بعد بداية المدى", tok=self.current, code=AR_EXPECTED_TOKEN)
+            self.advance()  # إلي
+            stop_expr = self.parse_expr()
+            args = [start_expr, stop_expr]
+            if self._is_contextual(self.current, "بخطوة"):
+                self.advance()  # بخطوة
+                args.append(self.parse_expr())
+            func = A.Name(id="كرر", span=Span(range_start.line, range_start.col, range_start.end_line, range_start.end_col))
+            iter_expr = self._finish(A.Call(func=func, args=args, keywords=[]), range_start)
+        else:
+            self.expect_kw("in", "متوقع الكلمة 'في' أو 'من ... إلي' بعد متغير التكرار")
+            iter_expr = self.parse_testlist()
         self.expect_op(":", "متوقع ':' بعد حلقية 'لكل'", code=AR_EXPECTED_COLON)
         body = self.parse_suite()
         orelse: list[A.Stmt] = []
@@ -284,7 +333,9 @@ class Parser:
             self.advance()
             self.expect_op(":")
             orelse = self.parse_suite()
-        return self._finish(A.For(target=target, iter=iter_expr, body=body, orelse=orelse), start)
+        return self._finish(
+            A.For(target=target, iter=iter_expr, body=body, orelse=orelse, is_async=is_async), start
+        )
 
     def parse_suite(self) -> list[A.Stmt]:
         """كتلة بعد ':' — إما جملة في نفس السطر أو كتلة مُزاحة."""
@@ -308,7 +359,7 @@ class Parser:
             self._error("الكتلة لا يمكن أن تكون فارغة", code=AR_EXPECTED_BLOCK)
         return body
 
-    def parse_def(self, decorators: list[A.Expr]) -> A.FunctionDef:
+    def parse_def(self, decorators: list[A.Expr], is_async: bool = False) -> A.FunctionDef:
         start = self.current
         self.expect_kw("def")
         name_tok = self.current
@@ -327,7 +378,15 @@ class Parser:
         self.expect_op(":", "متوقع ':' بعد تعريف الدالة", code=AR_EXPECTED_COLON)
         body = self.parse_suite()
         return self._finish(
-            A.FunctionDef(name=name, params=params, returns=returns, body=body, decorators=decorators), start
+            A.FunctionDef(
+                name=name,
+                params=params,
+                returns=returns,
+                body=body,
+                decorators=decorators,
+                is_async=is_async,
+            ),
+            start,
         )
 
     def _expect_param_name(self) -> str:
@@ -345,8 +404,26 @@ class Parser:
         params: list[A.Param] = []
         kwonly_mode = False
         seen_default = False
+        seen_posonly_marker = False
         while not self.check_op(")"):
             start = self.current
+            if self.check_op("/"):
+                if not params or kwonly_mode or seen_posonly_marker:
+                    self._error(
+                        "'/' تفصل المعاملات الموضعية فقط ويجب أن تسبقها معاملات عادية",
+                        tok=start,
+                        code=AR_SYNTAX,
+                    )
+                self.advance()
+                seen_posonly_marker = True
+                for p in params:
+                    if p.kind == "arg":
+                        p.kind = "posonly"
+                if self.check_op(")"):
+                    break
+                if not self.match_op(","):
+                    self._error("متوقع ',' أو ')' بعد '/'", tok=self.current, code=AR_EXPECTED_TOKEN)
+                continue
             if self.match_op("*"):
                 if self.check_op(","):
                     self.advance()
@@ -437,7 +514,7 @@ class Parser:
             self._error("'حاول' تحتاج إلى 'امسك' أو 'أخيراً' على الأقل", tok=start, code=AR_SYNTAX)
         return self._finish(A.Try(body=body, handlers=handlers, orelse=orelse, finalbody=finalbody), start)
 
-    def parse_with(self) -> A.With:
+    def parse_with(self, is_async: bool = False) -> A.With:
         start = self.current
         self.expect_kw("with")
         items: list[A.WithItem] = []
@@ -452,7 +529,232 @@ class Parser:
                 break
         self.expect_op(":", "متوقع ':' بعد 'مع'", code=AR_EXPECTED_COLON)
         body = self.parse_suite()
-        return self._finish(A.With(items=items, body=body), start)
+        return self._finish(A.With(items=items, body=body, is_async=is_async), start)
+
+    # ------------------------------------------------------------------
+    # مطابقة الأنماط (طابق/حالة)
+    # ------------------------------------------------------------------
+    def parse_match(self) -> A.Match:
+        start = self.current
+        self.expect_kw("match")
+        subject = self.parse_testlist()
+        self.expect_op(":", "متوقع ':' بعد تعبير 'طابق'", code=AR_EXPECTED_COLON)
+        if not self.at(NEWLINE):
+            self._error("متوقع بداية كتلة حالات بعد 'طابق'", code=AR_EXPECTED_BLOCK)
+        self.advance()  # NEWLINE
+        if not self.at(INDENT):
+            self._error("متوقع كتلة حالات مُزاحة بعد 'طابق'", code=AR_EXPECTED_BLOCK)
+        self.advance()  # INDENT
+        cases: list[A.MatchCase] = []
+        while not self.at(DEDENT) and not self.at(EOF):
+            if self.at(NEWLINE):
+                self.advance()
+                continue
+            if not self.check_kw("case"):
+                self._error(
+                    "متوقع 'حالة' داخل جملة 'طابق'",
+                    tok=self.current,
+                    code=AR_EXPECTED_TOKEN,
+                )
+            cstart = self.current
+            self.advance()  # حالة
+            pattern = self.parse_pattern()
+            guard = None
+            if self.match_kw("if"):
+                guard = self.parse_expr()
+            self.expect_op(":", "متوقع ':' بعد نمط 'حالة'", code=AR_EXPECTED_COLON)
+            body = self.parse_suite()
+            cases.append(
+                self._finish(A.MatchCase(pattern=pattern, guard=guard, body=body), cstart)
+            )
+        if self.at(DEDENT):
+            self.advance()
+        if not cases:
+            self._error("جملة 'طابق' تحتاج إلى حالة واحدة على الأقل", tok=start, code=AR_EXPECTED_BLOCK)
+        return self._finish(A.Match(subject=subject, cases=cases), start)
+
+    def parse_pattern(self) -> A.Pattern:
+        start = self.current
+        pattern = self.parse_or_pattern()
+        if self.match_kw("as"):
+            name_tok = self.current
+            if name_tok.kind != NAME:
+                self._error("متوقع اسم بعد 'كال' في النمط", tok=name_tok, code=AR_EXPECTED_TOKEN)
+            self.advance()
+            pattern = self._finish(A.MatchAs(pattern=pattern, name=name_tok.text), start)
+        return pattern
+
+    def parse_or_pattern(self) -> A.Pattern:
+        start = self.current
+        patterns = [self.parse_closed_pattern()]
+        while self.match_op("|"):
+            patterns.append(self.parse_closed_pattern())
+        if len(patterns) == 1:
+            return patterns[0]
+        return self._finish(A.MatchOr(patterns=patterns), start)
+
+    def parse_pattern_item(self) -> A.Pattern:
+        start = self.current
+        if self.match_op("*"):
+            tok = self.current
+            if tok.kind != NAME:
+                self._error("متوقع اسم بعد '*' في النمط", tok=tok, code=AR_EXPECTED_TOKEN)
+            self.advance()
+            name = None if tok.text == "_" else tok.text
+            return self._finish(A.MatchStar(name=name), start)
+        return self.parse_pattern()
+
+    def _parse_pattern_dotted(self) -> tuple[A.Expr, bool]:
+        """يقرأ اسمًا أو سلسلة خصائص (A.B.C) ويرجع التعبير وهل توجد نقطة."""
+        start_tok = self.current
+        if start_tok.kind not in (NAME, KEYWORD):
+            self._error("متوقع اسم نمط", tok=start_tok, code=AR_EXPECTED_TOKEN)
+        if start_tok.kind == KEYWORD and start_tok.canonical not in ("self", "super"):
+            self._error(f"كلمة محجوزة غير صالحة في النمط: '{start_tok.text}'", tok=start_tok)
+        self.advance()
+        expr: A.Expr = self._finish(A.Name(id=start_tok.text), start_tok)
+        has_dot = False
+        while self.match_op("."):
+            attr_tok = self.current
+            if attr_tok.kind not in (NAME, KEYWORD):
+                self._error("متوقع اسم خاصية بعد '.' في النمط", tok=attr_tok, code=AR_EXPECTED_TOKEN)
+            self.advance()
+            expr = self._finish(A.Attribute(value=expr, attr=attr_tok.text), start_tok)
+            has_dot = True
+        return expr, has_dot
+
+    def parse_closed_pattern(self) -> A.Pattern:
+        start = self.current
+        tok = self.current
+
+        if tok.kind == NUMBER or (
+            tok.kind == OP and tok.canonical in ("+", "-") and self.peek(1).kind == NUMBER
+        ):
+            value = self.parse_unary()
+            return self._finish(A.MatchValue(value=value), start)
+
+        if tok.kind == STRING:
+            value = self.parse_atom()
+            return self._finish(A.MatchValue(value=value), start)
+
+        if tok.kind == OP and tok.canonical in ("(", "["):
+            closing = ")" if tok.canonical == "(" else "]"
+            self.advance()
+            if self.match_op(closing):
+                if closing == ")":
+                    return self._finish(A.MatchSequence(patterns=[]), start)
+                return self._finish(A.MatchSequence(patterns=[]), start)
+            first = self.parse_pattern_item()
+            if self.match_op(","):
+                patterns = [first]
+                while not self.check_op(closing) and not self.at(EOF):
+                    patterns.append(self.parse_pattern_item())
+                    if not self.match_op(","):
+                        break
+                self.expect_op(closing, "متوقع إغلاق نمط التسلسل")
+                return self._finish(A.MatchSequence(patterns=patterns), start)
+            self.expect_op(closing, "متوقع إغلاق نمط التسلسل")
+            if isinstance(first, A.MatchStar):
+                self._error("لا يمكن استخدام '*' خارج نمط تسلسلي", tok=start)
+            if closing == ")":
+                return first
+            return self._finish(A.MatchSequence(patterns=[first]), start)
+
+        if tok.kind == OP and tok.canonical == "{":
+            self.advance()
+            keys: list[A.Expr] = []
+            patterns: list[A.Pattern] = []
+            rest: str | None = None
+            while not self.check_op("}"):
+                if self.match_op("**"):
+                    name_tok = self.current
+                    if name_tok.kind != NAME:
+                        self._error("متوقع اسم بعد '**' في النمط", tok=name_tok, code=AR_EXPECTED_TOKEN)
+                    self.advance()
+                    rest = name_tok.text
+                else:
+                    kstart = self.current
+                    key = self.parse_expr()
+                    self.expect_op(":", "متوقع ':' بين المفتاح والنمط")
+                    pat = self.parse_pattern()
+                    keys.append(key)
+                    patterns.append(pat)
+                if not self.match_op(","):
+                    break
+                if self.check_op("}"):
+                    break
+            self.expect_op("}", "متوقع '}' لإغلاق نمط القاموس")
+            return self._finish(A.MatchMapping(keys=keys, patterns=patterns, rest=rest), start)
+
+        if tok.kind == KEYWORD:
+            if tok.canonical == "None":
+                self.advance()
+                return self._finish(A.MatchSingleton(value=None), start)
+            if tok.canonical == "True":
+                self.advance()
+                return self._finish(A.MatchSingleton(value=True), start)
+            if tok.canonical == "False":
+                self.advance()
+                return self._finish(A.MatchSingleton(value=False), start)
+            if tok.canonical in ("self", "super"):
+                expr, has_dot = self._parse_pattern_dotted()
+                if self.check_op("("):
+                    return self._parse_match_class(expr, start)
+                return self._finish(A.MatchValue(value=expr), start)
+            self._error(f"كلمة محجوزة غير صالحة في النمط: '{tok.text}'", tok=tok)
+
+        if tok.kind == NAME:
+            if tok.text == "_":
+                self.advance()
+                return self._finish(A.MatchCapture(name=None), start)
+            # هل يتبع الاسم نقطة أو قوس فتح؟ إذن قيمة أو نمط صنف.
+            if (self.peek(1).kind == OP and self.peek(1).canonical in (".", "(")):
+                expr, has_dot = self._parse_pattern_dotted()
+                if self.check_op("("):
+                    return self._parse_match_class(expr, start)
+                if has_dot:
+                    return self._finish(A.MatchValue(value=expr), start)
+                self._error("نمط الاسم المجرد يجب أن يكون التقاطًا", tok=start)
+            self.advance()
+            return self._finish(A.MatchCapture(name=tok.text), start)
+
+        self._error(
+            f"متوقع نمط بعد 'حالة' ولكن وجدت '{self._describe(tok)}'",
+            tok=tok,
+            code=AR_EXPECTED_EXPRESSION,
+        )
+
+    def _parse_match_class(self, cls: A.Expr, start: Token) -> A.MatchClass:
+        self.expect_op("(")
+        patterns: list[A.Pattern] = []
+        kwd_attrs: list[str] = []
+        kwd_patterns: list[A.Pattern] = []
+        while not self.check_op(")"):
+            if (
+                self.current.kind in (NAME, KEYWORD)
+                and self.peek(1).kind == OP
+                and self.peek(1).canonical == "="
+            ):
+                attr_tok = self.advance()
+                self.advance()  # '='
+                kwd_attrs.append(attr_tok.text)
+                kwd_patterns.append(self.parse_pattern())
+            else:
+                patterns.append(self.parse_pattern())
+            if not self.match_op(","):
+                break
+            if self.check_op(")"):
+                break
+        self.expect_op(")", "متوقع ')' لإغلاق نمط الصنف")
+        return self._finish(
+            A.MatchClass(
+                cls=cls,
+                patterns=patterns,
+                kwd_attrs=kwd_attrs,
+                kwd_patterns=kwd_patterns,
+            ),
+            start,
+        )
 
     def _expect_plain_name(self, message: str) -> str:
         tok = self.current
@@ -520,6 +822,33 @@ class Parser:
                 test = self.parse_expr()
                 msg = self.parse_expr() if self.match_op(",") else None
                 return self._finish(A.Assert(test=test, msg=msg), start)
+            if c == "raise":
+                self.advance()
+                exc = None
+                cause = None
+                if not self._at_stmt_end():
+                    exc = self.parse_expr()
+                    if self.check_kw("raise_cause"):
+                        self.advance()
+                        cause = self.parse_expr()
+                return self._finish(A.Raise(exc=exc, cause=cause), start)
+            if c in ("global", "nonlocal"):
+                self.advance()
+                names: list[str] = []
+                while True:
+                    name_tok = self.current
+                    if name_tok.kind != NAME:
+                        self._error(
+                            "متوقع اسم متغير بعد إعلان النطاق",
+                            tok=name_tok,
+                            code=AR_EXPECTED_TOKEN,
+                        )
+                    self.advance()
+                    names.append(name_tok.text)
+                    if not self.match_op(","):
+                        break
+                node_cls = A.Global if c == "global" else A.Nonlocal
+                return self._finish(node_cls(names=names), start)
             if c in _COMPOUND_KEYWORDS:
                 self._error(f"'{tok.text}' لا يمكن أن تأتي هنا", tok=tok, code=AR_UNEXPECTED_TOKEN)
 
@@ -715,7 +1044,16 @@ class Parser:
             test = self.parse_or()
             self.expect_kw("else", "متوقع 'وإلا' في التعبير الشرطي")
             orelse = self.parse_expr()
-            return self._finish(A.IfExp(test=test, body=body, orelse=orelse), start)
+            body = self._finish(A.IfExp(test=test, body=body, orelse=orelse), start)
+        if self.match_op(":="):
+            if not isinstance(body, A.Name):
+                self._error(
+                    "الطرف الأيسر لـ ':=' يجب أن يكون اسم متغير",
+                    tok=start,
+                    code=AR_INVALID_TARGET,
+                )
+            value = self.parse_expr()
+            return self._finish(A.NamedExpr(target=body, value=value), start)
         return body
 
     def parse_or(self) -> A.Expr:
@@ -840,6 +1178,10 @@ class Parser:
 
     def parse_unary(self) -> A.Expr:
         start = self.current
+        if self.check_kw("await"):
+            self.advance()
+            operand = self.parse_unary()
+            return self._finish(A.Await(value=operand), start)
         if self.check_op("+", "-", "~"):
             op = self.advance().canonical
             operand = self.parse_unary()
@@ -860,8 +1202,15 @@ class Parser:
         node = self.parse_atom()
         while True:
             if self.check_op("("):
-                args, keywords = self.parse_call_arguments()
-                node = self._finish(A.Call(func=node, args=args, keywords=keywords), start)
+                if (
+                    isinstance(node, A.Name)
+                    and normalize_word(node.id) == normalize_word("كرر")
+                    and self._is_contextual(self.peek(1), "من", "إلي")
+                ):
+                    node = self._parse_range_call(node, start)
+                else:
+                    args, keywords = self.parse_call_arguments()
+                    node = self._finish(A.Call(func=node, args=args, keywords=keywords), start)
             elif self.check_op("["):
                 node = self._parse_subscript(node, start)
             elif self.check_op("."):
@@ -874,6 +1223,36 @@ class Parser:
             else:
                 break
         return node
+
+    def _parse_range_call(self, func: A.Name, start: Token) -> A.Call:
+        """كرر(من 1 إلي 10 [بخطوة 2])  →  كرر(1, 10[, 2])."""
+        self.expect_op("(")
+        if self._is_contextual(self.current, "من"):
+            self.advance()
+            args: list[A.Expr] = [self.parse_expr()]
+        elif self._is_contextual(self.current, "إلي"):
+            zero = A.Literal(kind="int", value=0, raw="0", span=Span.from_token(start))
+            args = [zero]
+        else:
+            self._error("متوقع 'من' أو 'إلي' داخل صياغة كرر", tok=self.current)
+        if not self._is_contextual(self.current, "إلي"):
+            self._error("متوقع 'إلي' في صياغة كرر", tok=self.current, code=AR_EXPECTED_TOKEN)
+        self.advance()
+        args.append(self.parse_expr())
+        if self._is_contextual(self.current, "بخطوة"):
+            self.advance()
+            args.append(self.parse_expr())
+        self.expect_op(")", "متوقع ')' لإغلاق كرر")
+        return self._finish(A.Call(func=func, args=args, keywords=[]), start)
+
+    def _at_comp_for(self) -> bool:
+        if self.check_kw("for"):
+            return True
+        return (
+            self.check_kw("async")
+            and self.peek(1).kind == KEYWORD
+            and self.peek(1).canonical == "for"
+        )
 
     def parse_call_arguments(self) -> tuple[list[A.Expr], list[A.KeywordArg]]:
         self.expect_op("(")
@@ -903,7 +1282,7 @@ class Parser:
                 keywords.append(self._finish(A.KeywordArg(name=name, value=value), kstart))
             else:
                 expr = self.parse_expr()
-                if self.check_kw("for") and not args and not keywords:
+                if self._at_comp_for() and not args and not keywords:
                     gens = self.parse_comp_clauses()
                     expr = self._finish(A.GeneratorExp(elt=expr, generators=gens), kstart)
                 args.append(expr)
@@ -952,9 +1331,17 @@ class Parser:
 
     def parse_comp_clauses(self) -> list[A.Comprehension]:
         gens: list[A.Comprehension] = []
-        while self.check_kw("for"):
+        while self.check_kw("for") or (
+            self.check_kw("async")
+            and self.peek(1).kind == KEYWORD
+            and self.peek(1).canonical == "for"
+        ):
             start = self.current
-            self.advance()
+            is_async = False
+            if self.check_kw("async"):
+                self.advance()
+                is_async = True
+            self.expect_kw("for")
             target = self.parse_for_target_list()
             self.expect_kw("in", "متوقع 'في' في التعبير الفهمي")
             iter_expr = self.parse_or()
@@ -962,7 +1349,12 @@ class Parser:
             while self.check_kw("if"):
                 self.advance()
                 ifs.append(self.parse_or())
-            gens.append(self._finish(A.Comprehension(target=target, iter=iter_expr, ifs=ifs), start))
+            gens.append(
+                self._finish(
+                    A.Comprehension(target=target, iter=iter_expr, ifs=ifs, is_async=is_async),
+                    start,
+                )
+            )
         return gens
 
     def parse_atom(self) -> A.Expr:
@@ -1012,10 +1404,20 @@ class Parser:
             if c in ("self", "super"):
                 self.advance()
                 return self._finish(A.Name(id=c), start)
+            if c == "lambda":
+                return self.parse_lambda(start)
             if c == "yield":
                 self.advance()
-                value = self.parse_testlist() if self._can_start_expr(self.current) else None
-                return self._finish(A.Yield(value=value), start)
+                is_from = False
+                if self._is_contextual(self.current, "من"):
+                    self.advance()
+                    is_from = True
+                    value = self.parse_testlist()
+                elif self._can_start_expr(self.current):
+                    value = self.parse_testlist()
+                else:
+                    value = None
+                return self._finish(A.Yield(value=value, is_from=is_from), start)
             self._error(f"متوقع تعبير ولكن وجدت '{tok.text}'", tok=tok, code=AR_EXPECTED_EXPRESSION)
 
         if tok.kind == OP:
@@ -1031,13 +1433,69 @@ class Parser:
 
         self._error(f"متوقع تعبير ولكن وجدت '{self._describe(tok)}'", tok=tok, code=AR_EXPECTED_EXPRESSION)
 
+    def parse_lambda(self, start: Token) -> A.Lambda:
+        self.expect_kw("lambda")
+        params: list[A.Param] = []
+        if self.check_op("("):
+            params = self.parse_params()
+        elif not self.check_op(":"):
+            params = self._parse_lambda_params()
+        self.expect_op(":", "متوقع ':' بعد معاملات الدالة المجهولة", code=AR_EXPECTED_COLON)
+        body = self.parse_expr()
+        return self._finish(A.Lambda(params=params, body=body), start)
+
+    def _parse_lambda_params(self) -> list[A.Param]:
+        params: list[A.Param] = []
+        kwonly_mode = False
+        seen_default = False
+        while True:
+            pstart = self.current
+            if self.match_op("*"):
+                if self.check_op(","):
+                    self.advance()
+                    kwonly_mode = True
+                    if self.check_op(":"):
+                        break
+                    continue
+                if self.check_op(":"):
+                    kwonly_mode = True
+                    break
+                name = self._expect_param_name()
+                params.append(self._finish(A.Param(name=name, kind="vararg"), pstart))
+                kwonly_mode = True
+            elif self.match_op("**"):
+                name = self._expect_param_name()
+                params.append(self._finish(A.Param(name=name, kind="kwarg"), pstart))
+            else:
+                name = self._expect_param_name()
+                default = self.parse_expr() if self.match_op("=") else None
+                kind = "kwonly" if kwonly_mode else "arg"
+                if kind == "arg":
+                    if default is not None:
+                        seen_default = True
+                    elif seen_default:
+                        self._error(
+                            "معامل بدون قيمة افتراضية لا يمكن أن يأتي بعد معامل له قيمة افتراضية",
+                            tok=pstart,
+                            code=AR_SYNTAX,
+                        )
+                params.append(
+                    self._finish(A.Param(name=name, default=default, kind=kind), pstart)
+                )
+            if self.match_op(","):
+                if self.check_op(":"):
+                    break
+                continue
+            break
+        return params
+
     def _parse_paren(self) -> A.Expr:
         start = self.current
         self.expect_op("(")
         if self.match_op(")"):
             return self._finish(A.Tuple(elts=[]), start)
         first = self.parse_star_expr()
-        if self.check_kw("for"):
+        if self._at_comp_for():
             gens = self.parse_comp_clauses()
             self.expect_op(")", "متوقع ')' لإغلاق التعبير الفهمي")
             return self._finish(A.GeneratorExp(elt=first, generators=gens), start)
@@ -1060,7 +1518,7 @@ class Parser:
         if self.match_op("]"):
             return self._finish(A.List(elts=[]), start)
         first = self.parse_star_expr()
-        if self.check_kw("for") and not isinstance(first, A.Starred):
+        if self._at_comp_for() and not isinstance(first, A.Starred):
             gens = self.parse_comp_clauses()
             self.expect_op("]", "متوقع ']' لإغلاق التعبير الفهمي")
             return self._finish(A.ListComp(elt=first, generators=gens), start)
@@ -1093,7 +1551,7 @@ class Parser:
             elif self.check_op(":"):
                 self.advance()
                 value = self.parse_expr()
-                if self.check_kw("for"):
+                if self._at_comp_for():
                     gens = self.parse_comp_clauses()
                     self.expect_op("}", "متوقع '}' لإغلاق التعبير الفهمي")
                     return self._finish(A.DictComp(key=first, value=value, generators=gens), start)
@@ -1101,7 +1559,7 @@ class Parser:
                 is_dict = True
                 set_elts = []
             else:
-                if self.check_kw("for"):
+                if self._at_comp_for():
                     gens = self.parse_comp_clauses()
                     self.expect_op("}", "متوقع '}' لإغلاق التعبير الفهمي")
                     return self._finish(A.SetComp(elt=first, generators=gens), start)

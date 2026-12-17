@@ -156,8 +156,8 @@ def _builtin_types() -> dict[str, Type]:
         "float": _sig([_p("قيمة", ANY)], FLOAT),
         "نوع": _sig([_p("قيمة", ANY)], ANY),
         "type": _sig([_p("قيمة", ANY)], ANY),
-        "كرر": _sig([vararg_any], TList(INT)),
-        "range": _sig([vararg_any], TList(INT)),
+        "كرر": _sig([vararg_any, kwargs_any], TList(INT)),
+        "range": _sig([vararg_any, kwargs_any], TList(INT)),
         "قائمة": _sig([vararg_any, kwargs_any], TList(ANY)),
         "list": _sig([vararg_any], TList(ANY)),
         "قاموس": _sig([vararg_any, kwargs_any], TDict(ANY, ANY)),
@@ -518,6 +518,16 @@ class TypeChecker:
                 self._check_stmt(item, env)
             for item in stmt.finalbody:
                 self._check_stmt(item, env)
+        elif isinstance(stmt, A.Match):
+            self._check_expr(stmt.subject, env)
+            before = dict(env.vars)
+            for case in stmt.cases:
+                self._check_pattern(case.pattern, env)
+                if case.guard is not None:
+                    self._check_expr(case.guard, env)
+                for item in case.body:
+                    self._check_stmt(item, env)
+            env.vars = self._merge_branch(before, dict(env.vars), dict(before))
         elif isinstance(stmt, A.With):
             for item in stmt.items:
                 ctx_type = self._check_expr(item.context_expr, env)
@@ -553,6 +563,42 @@ class TypeChecker:
                     self._check_expr(t, env)
         elif isinstance(stmt, (A.Pass, A.Break, A.Continue, A.Global, A.Nonlocal)):
             pass
+
+    def _check_pattern(self, pattern: A.Pattern, env: TEnv) -> None:
+        if isinstance(pattern, A.MatchValue):
+            self._check_expr(pattern.value, env)
+        elif isinstance(pattern, A.MatchCapture):
+            if pattern.name:
+                env.set(pattern.name, ANY, declared=False)
+        elif isinstance(pattern, A.MatchStar):
+            if pattern.name:
+                env.set(pattern.name, ANY, declared=False)
+        elif isinstance(pattern, A.MatchSequence):
+            for p in pattern.patterns:
+                self._check_pattern(p, env)
+        elif isinstance(pattern, A.MatchMapping):
+            for key in pattern.keys:
+                self._check_expr(key, env)
+            for p in pattern.patterns:
+                self._check_pattern(p, env)
+            if pattern.rest:
+                env.set(pattern.rest, ANY, declared=False)
+        elif isinstance(pattern, A.MatchClass):
+            self._check_expr(pattern.cls, env)
+            for p in pattern.patterns:
+                self._check_pattern(p, env)
+            for p in pattern.kwd_patterns:
+                self._check_pattern(p, env)
+        elif isinstance(pattern, A.MatchOr):
+            for p in pattern.patterns:
+                self._check_pattern(p, env)
+        elif isinstance(pattern, A.MatchAs):
+            if pattern.pattern is not None:
+                self._check_pattern(pattern.pattern, env)
+            if pattern.name:
+                env.set(pattern.name, ANY, declared=False)
+        elif isinstance(pattern, A.MatchSingleton):
+            return
 
     def _check_class(self, node: A.ClassDef, env: TEnv) -> None:
         ci = self.classes.setdefault(node.name, ClassInfo(node.name))
@@ -851,7 +897,21 @@ class TypeChecker:
             self._check_expr(node.value, env)
             return ANY
         if isinstance(node, A.Lambda):
-            return ANY
+            lambda_env = TEnv("function", parent=env)
+            param_sigs: list[ParamSig] = []
+            for p in node.params:
+                if p.default is not None:
+                    self._check_expr(p.default, env)
+                ptype = self._resolve_type(p.annotation, env) if p.annotation is not None else ANY
+                param_sigs.append(ParamSig(p.name, ptype, p.kind, p.default is not None))
+                if p.kind == "vararg":
+                    lambda_env.set(p.name, TList(ptype) if ptype != ANY else ANY, declared=True)
+                elif p.kind == "kwarg":
+                    lambda_env.set(p.name, TDict(STR, ptype) if ptype != ANY else ANY, declared=True)
+                else:
+                    lambda_env.set(p.name, ptype, declared=True)
+            body_type = self._check_expr(node.body, lambda_env) if node.body is not None else ANY
+            return TFunc(tuple(param_sigs), body_type)
         return ANY
 
     def _starred_elem(self, t: Type) -> Type:

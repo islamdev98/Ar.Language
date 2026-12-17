@@ -408,6 +408,79 @@ class With(Stmt):
     is_async: bool = False
 
 
+# ---------------------------------------------------------------------------
+# مطابقة الأنماط (match/case)
+# ---------------------------------------------------------------------------
+
+@dataclass(kw_only=True)
+class Pattern(Node):
+    pass
+
+
+@dataclass(kw_only=True)
+class MatchValue(Pattern):
+    value: Expr
+
+
+@dataclass(kw_only=True)
+class MatchSingleton(Pattern):
+    value: object = None
+
+
+@dataclass(kw_only=True)
+class MatchCapture(Pattern):
+    name: str | None = None  # None تعني النمط العام _
+
+
+@dataclass(kw_only=True)
+class MatchStar(Pattern):
+    name: str | None = None
+
+
+@dataclass(kw_only=True)
+class MatchSequence(Pattern):
+    patterns: list[Pattern] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class MatchMapping(Pattern):
+    keys: list[Expr] = field(default_factory=list)
+    patterns: list[Pattern] = field(default_factory=list)
+    rest: str | None = None
+
+
+@dataclass(kw_only=True)
+class MatchClass(Pattern):
+    cls: Expr
+    patterns: list[Pattern] = field(default_factory=list)
+    kwd_attrs: list[str] = field(default_factory=list)
+    kwd_patterns: list[Pattern] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class MatchOr(Pattern):
+    patterns: list[Pattern] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class MatchAs(Pattern):
+    pattern: Pattern | None = None
+    name: str | None = None
+
+
+@dataclass(kw_only=True)
+class MatchCase(Node):
+    pattern: Pattern
+    guard: Expr | None = None
+    body: list[Stmt] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class Match(Stmt):
+    subject: Expr
+    cases: list[MatchCase] = field(default_factory=list)
+
+
 # ===========================================================================
 # مساعدات الزيارة
 # ===========================================================================

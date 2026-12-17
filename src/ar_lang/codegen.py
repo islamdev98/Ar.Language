@@ -44,7 +44,7 @@ def _expr_precedence(node: A.Expr) -> int:
         return _BIN_PREC.get(node.op, 9)
     if isinstance(node, A.IfExp):
         return 0
-    if isinstance(node, A.Yield):
+    if isinstance(node, (A.Yield, A.Lambda, A.NamedExpr)):
         return 0
     if isinstance(node, (A.Name, A.Literal, A.List, A.Tuple, A.Set, A.Dict)):
         return 13
@@ -153,7 +153,7 @@ class CodeGenerator:
         if isinstance(node, A.NamedExpr):
             return f"({self.expr(node.target)} := {self.expr(node.value)})"
         if isinstance(node, A.Lambda):
-            params = ", ".join(p.name for p in node.params)
+            params = self._params(node.params, allow_annotations=False)
             return f"lambda {params}: {self.expr(node.body)}" if params else f"lambda: {self.expr(node.body)}"
         if isinstance(node, A.Slice):
             return self._slice_text(node)
@@ -194,7 +194,8 @@ class CodeGenerator:
     def _comp_clauses(self, generators: list[A.Comprehension]) -> str:
         parts = []
         for gen in generators:
-            part = f"for {self.expr(gen.target)} in {self.expr(gen.iter)}"
+            prefix = "async for" if gen.is_async else "for"
+            part = f"{prefix} {self.expr(gen.target)} in {self.expr(gen.iter)}"
             for cond in gen.ifs:
                 part += f" if {self.expr(cond)}"
             parts.append(part)
@@ -381,8 +382,52 @@ class CodeGenerator:
             self._line(indent, "global " + ", ".join(node.names))
         elif isinstance(node, A.Nonlocal):
             self._line(indent, "nonlocal " + ", ".join(node.names))
+        elif isinstance(node, A.Match):
+            self._line(indent, f"match {self.expr(node.subject)}:")
+            for case in node.cases:
+                pattern = self._pattern(case.pattern)
+                head = f"case {pattern}"
+                if case.guard is not None:
+                    head += f" if {self.expr(case.guard)}"
+                self._line(indent + 1, head + ":")
+                self._body(case.body, indent + 2)
         else:
             self._line(indent, f"# غير مدعوم: {type(node).__name__}")
+
+    def _pattern(self, node: A.Pattern, nested: bool = False) -> str:
+        if isinstance(node, A.MatchValue):
+            return self.expr(node.value)
+        if isinstance(node, A.MatchSingleton):
+            if node.value is None:
+                return "None"
+            return "True" if node.value else "False"
+        if isinstance(node, A.MatchCapture):
+            return node.name or "_"
+        if isinstance(node, A.MatchStar):
+            return "*" + (node.name or "_")
+        if isinstance(node, A.MatchSequence):
+            return "[" + ", ".join(self._pattern(p, True) for p in node.patterns) + "]"
+        if isinstance(node, A.MatchMapping):
+            parts = [
+                f"{self.expr(k)}: {self._pattern(p, True)}"
+                for k, p in zip(node.keys, node.patterns)
+            ]
+            if node.rest:
+                parts.append(f"**{node.rest}")
+            return "{" + ", ".join(parts) + "}"
+        if isinstance(node, A.MatchClass):
+            parts = [self._pattern(p, True) for p in node.patterns]
+            for attr, pat in zip(node.kwd_attrs, node.kwd_patterns):
+                parts.append(f"{attr}={self._pattern(pat, True)}")
+            return f"{self.expr(node.cls)}(" + ", ".join(parts) + ")"
+        if isinstance(node, A.MatchOr):
+            text = " | ".join(self._pattern(p, True) for p in node.patterns)
+            return f"({text})" if nested else text
+        if isinstance(node, A.MatchAs):
+            if node.pattern is None:
+                return node.name or "_"
+            return f"{self._pattern(node.pattern, True)} as {node.name}"
+        return "_"
 
     def _emit_if(self, node: A.If, indent: int, keyword: str) -> None:
         self._line(indent, f"{keyword} {self.expr(node.test)}:")
@@ -395,11 +440,11 @@ class CodeGenerator:
             self._line(indent, "else:")
             self._body(node.orelse, indent + 1)
 
-    def _params(self, params: list[A.Param]) -> str:
+    def _params(self, params: list[A.Param], *, allow_annotations: bool = True) -> str:
         parts: list[str] = []
         has_vararg = any(p.kind == "vararg" for p in params)
         kwonly_marker_added = False
-        for p in params:
+        for idx, p in enumerate(params):
             if p.kind == "kwonly" and not has_vararg and not kwonly_marker_added:
                 parts.append("*")
                 kwonly_marker_added = True
@@ -410,11 +455,15 @@ class CodeGenerator:
                 text = "**" + p.name
             else:
                 text = p.name
-            if p.annotation is not None:
+            if allow_annotations and p.annotation is not None:
                 text += f": {self.type_expr(p.annotation)}"
             if p.default is not None:
                 text += f" = {self.expr(p.default)}"
             parts.append(text)
+            if p.kind == "posonly" and (
+                idx + 1 == len(params) or params[idx + 1].kind != "posonly"
+            ):
+                parts.append("/")
         return ", ".join(parts)
 
     # ------------------------------------------------------------------

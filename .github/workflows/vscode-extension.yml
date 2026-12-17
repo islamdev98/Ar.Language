@@ -1,0 +1,40 @@
+name: Build VS Code extension
+on:
+  workflow_dispatch:
+  push:
+    paths: ['src/ar_lang/**', 'vscode-extension/**', '.github/workflows/vscode-extension.yml']
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: Copy current language source
+        run: Copy-Item -Recurse src/ar_lang vscode-extension/python/ar_lang
+      - name: Regenerate syntax highlighting
+        working-directory: vscode-extension
+        run: python build.py
+      - name: Build ar.exe
+        working-directory: vscode-extension
+        run: |
+          pip install pyinstaller==6.11.1
+          pyinstaller --onedir --console --name ar --distpath bin --paths python --python-option "X utf8" --collect-submodules ar_lang --collect-submodules tkinter --hidden-import turtle --hidden-import random --hidden-import math --hidden-import time --hidden-import json --hidden-import datetime --hidden-import sqlite3 --hidden-import csv python/entry.py
+      - name: Smoke test
+        working-directory: vscode-extension
+        run: |
+          Set-Content -Encoding utf8 test.ar 'اطبع("نجح")'
+          "" | ./bin/ar/ar.exe run test.ar
+          if (-not (./bin/ar/ar.exe bridge meta | Select-String keywords)) { exit 1 }
+          Remove-Item test.ar
+      - name: Package VSIX
+        working-directory: vscode-extension
+        run: npx -y @vscode/vsce@3.2.1 package --target win32-x64 -o ar-language-win32-x64.vsix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ar-language-windows
+          path: vscode-extension/ar-language-win32-x64.vsix

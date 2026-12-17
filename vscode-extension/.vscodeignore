@@ -1,0 +1,6 @@
+build.py
+build/**
+*.spec
+python/**
+!python/*.py
+!python/ar_lang/*.py

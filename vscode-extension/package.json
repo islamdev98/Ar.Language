@@ -1,0 +1,129 @@
+{
+  "name": "ar-language",
+  "displayName": "ar language (ltc)",
+  "description": "دعم متكامل للغة البرمجة العربية ar",
+  "version": "1.1.0",
+  "publisher": "islamdev98",
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/islamdev98/Ar.Language"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "ar",
+        "aliases": [
+          "ar language"
+        ],
+        "extensions": [
+          ".ar"
+        ],
+        "configuration": "./language.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ar",
+        "scopeName": "source.ar",
+        "path": "./syntaxes/ar.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "ar",
+        "path": "./snippets/ar.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "arlang.run",
+        "title": "شغّل الملف",
+        "category": "ar",
+        "icon": "$(play)"
+      },
+      {
+        "command": "arlang.check",
+        "title": "افحص الملف",
+        "category": "ar",
+        "icon": "$(check)"
+      },
+      {
+        "command": "arlang.compile",
+        "title": "حوّل إلى Python",
+        "category": "ar",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "arlang.build",
+        "title": "ابنِ Bytecode (.arbc)",
+        "category": "ar",
+        "icon": "$(package)"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "arlang.run",
+          "when": "resourceLangId == ar"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "arlang.run",
+          "when": "resourceLangId == ar",
+          "group": "ar@0"
+        },
+        {
+          "command": "arlang.check",
+          "when": "resourceLangId == ar",
+          "group": "ar@1"
+        },
+        {
+          "command": "arlang.compile",
+          "when": "resourceLangId == ar",
+          "group": "ar@2"
+        },
+        {
+          "command": "arlang.build",
+          "when": "resourceLangId == ar",
+          "group": "ar@3"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "arlang.run",
+        "key": "f5",
+        "when": "editorTextFocus && editorLangId == ar"
+      }
+    ],
+    "configuration": {
+      "title": "ar language",
+      "properties": {
+        "arlang.pythonPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "مسار Python 3.10+ (فارغ = اكتشاف تلقائي)"
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[ar]": {
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true,
+        "editor.unicodeHighlight.ambiguousCharacters": false
+      }
+    }
+  }
+}

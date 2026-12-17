@@ -18,10 +18,12 @@ from dataclasses import dataclass, field
 from . import ast_nodes as A
 from . import runtime
 from .diagnostics import (
+    AR_AWAIT_OUTSIDE_ASYNC,
     AR_BREAK_OUTSIDE_LOOP,
     AR_CONTINUE_OUTSIDE_LOOP,
     AR_DUPLICATE_DEFINITION,
     AR_INVALID_IMPORT,
+    AR_NONLOCAL_AT_MODULE,
     AR_RETURN_OUTSIDE_FUNCTION,
     AR_UNDEFINED_NAME,
     AR_YIELD_OUTSIDE_FUNCTION,
@@ -41,6 +43,8 @@ class Scope:
         self.locals: set[str] = set()
         self.definitions: dict[str, str] = {}  # name -> function/class/import/variable
         self.has_star_import = False
+        self.global_names: set[str] = set()
+        self.nonlocal_names: set[str] = set()
 
 
 @dataclass
@@ -61,6 +65,7 @@ class SemanticAnalyzer:
         self.filename = filename
         self.diagnostics: list[Diagnostic] = []
         self._in_function = False
+        self._in_async = False
         self._loop_depth = 0
         self._module_scope: Scope | None = None
 
@@ -107,6 +112,8 @@ class SemanticAnalyzer:
 
     def _bind_target(self, target: A.Expr, scope: Scope, kind: str = "variable"):
         if isinstance(target, A.Name):
+            if target.id in scope.global_names or target.id in scope.nonlocal_names:
+                return
             self._bind(scope, target.id, kind)
         elif isinstance(target, (A.Tuple, A.List)):
             for elt in target.elts:
@@ -115,8 +122,44 @@ class SemanticAnalyzer:
             self._bind_target(target.value, scope, kind)
 
     def _collect(self, stmts: list[A.Stmt], scope: Scope, is_module: bool = False):
+        # إعلانات النطاق تطبّق على الدالة كلها ولو جاءت بعد موضع الاستخدام.
+        if scope.kind != "module":
+            for stmt in stmts:
+                if isinstance(stmt, A.Global):
+                    scope.global_names.update(stmt.names)
+                elif isinstance(stmt, A.Nonlocal):
+                    scope.nonlocal_names.update(stmt.names)
         for stmt in stmts:
             self._collect_stmt(stmt, scope, is_module)
+
+    def _bind_pattern(self, pattern: A.Pattern, scope: Scope):
+        if isinstance(pattern, A.MatchCapture):
+            if pattern.name:
+                self._bind(scope, pattern.name, "variable")
+        elif isinstance(pattern, A.MatchStar):
+            if pattern.name:
+                self._bind(scope, pattern.name, "variable")
+        elif isinstance(pattern, A.MatchAs):
+            if pattern.pattern is not None:
+                self._bind_pattern(pattern.pattern, scope)
+            if pattern.name:
+                self._bind(scope, pattern.name, "variable")
+        elif isinstance(pattern, A.MatchOr):
+            for p in pattern.patterns:
+                self._bind_pattern(p, scope)
+        elif isinstance(pattern, A.MatchSequence):
+            for p in pattern.patterns:
+                self._bind_pattern(p, scope)
+        elif isinstance(pattern, A.MatchMapping):
+            if pattern.rest:
+                self._bind(scope, pattern.rest, "variable")
+            for p in pattern.patterns:
+                self._bind_pattern(p, scope)
+        elif isinstance(pattern, A.MatchClass):
+            for p in pattern.patterns:
+                self._bind_pattern(p, scope)
+            for p in pattern.kwd_patterns:
+                self._bind_pattern(p, scope)
 
     def _collect_stmt(self, stmt: A.Stmt, scope: Scope, is_module: bool):
         if isinstance(stmt, A.FunctionDef):
@@ -138,6 +181,10 @@ class SemanticAnalyzer:
         elif isinstance(stmt, A.If):
             self._collect(stmt.body, scope, is_module)
             self._collect(stmt.orelse, scope, is_module)
+        elif isinstance(stmt, A.Match):
+            for case in stmt.cases:
+                self._bind_pattern(case.pattern, scope)
+                self._collect(case.body, scope, is_module)
         elif isinstance(stmt, A.Try):
             self._collect(stmt.body, scope, is_module)
             for handler in stmt.handlers:
@@ -178,6 +225,14 @@ class SemanticAnalyzer:
     def _resolve(self, name: str, scope: Scope) -> Scope | None:
         cur: Scope | None = scope
         while cur is not None:
+            if name in cur.global_names:
+                mod = self._module_scope
+                if mod is not None and (name in mod.locals or name in PYTHON_BUILTIN_NAMES):
+                    return mod
+                return None
+            if name in cur.nonlocal_names:
+                cur = self._step_out(cur)
+                continue
             if name in cur.locals:
                 return cur
             cur = self._step_out(cur)
@@ -275,13 +330,21 @@ class SemanticAnalyzer:
             for param in stmt.params:
                 func_scope.locals.add(param.name)
             self._collect(stmt.body, func_scope)
-            saved_fn, saved_loop = self._in_function, self._loop_depth
-            self._in_function, self._loop_depth = True, 0
+            saved_fn, saved_loop, saved_async = (
+                self._in_function,
+                self._loop_depth,
+                self._in_async,
+            )
+            self._in_function, self._loop_depth, self._in_async = True, 0, stmt.is_async
             try:
                 for item in stmt.body:
                     self._visit_stmt(item, func_scope)
             finally:
-                self._in_function, self._loop_depth = saved_fn, saved_loop
+                self._in_function, self._loop_depth, self._in_async = (
+                    saved_fn,
+                    saved_loop,
+                    saved_async,
+                )
         elif isinstance(stmt, A.ClassDef):
             for dec in stmt.decorators:
                 self._visit_expr(dec, scope)
@@ -291,13 +354,21 @@ class SemanticAnalyzer:
                 self._visit_expr(kw.value, scope)
             class_scope = Scope("class", parent=scope)
             self._collect(stmt.body, class_scope)
-            saved_fn, saved_loop = self._in_function, self._loop_depth
-            self._in_function, self._loop_depth = False, 0
+            saved_fn, saved_loop, saved_async = (
+                self._in_function,
+                self._loop_depth,
+                self._in_async,
+            )
+            self._in_function, self._loop_depth, self._in_async = False, 0, False
             try:
                 for item in stmt.body:
                     self._visit_stmt(item, class_scope)
             finally:
-                self._in_function, self._loop_depth = saved_fn, saved_loop
+                self._in_function, self._loop_depth, self._in_async = (
+                    saved_fn,
+                    saved_loop,
+                    saved_async,
+                )
         elif isinstance(stmt, A.If):
             self._visit_expr(stmt.test, scope)
             for item in stmt.body:
@@ -315,6 +386,12 @@ class SemanticAnalyzer:
             for item in stmt.orelse:
                 self._visit_stmt(item, scope)
         elif isinstance(stmt, A.For):
+            if stmt.is_async and not self._in_async:
+                self._report(
+                    AR_AWAIT_OUTSIDE_ASYNC,
+                    "الحلقة غير المتزامنة 'غير_متزامن لكل' مسموحة داخل دالة غير متزامنة فقط",
+                    stmt,
+                )
             self._visit_expr(stmt.iter, scope)
             self._visit_target(stmt.target, scope)
             self._loop_depth += 1
@@ -338,6 +415,12 @@ class SemanticAnalyzer:
             for item in stmt.finalbody:
                 self._visit_stmt(item, scope)
         elif isinstance(stmt, A.With):
+            if stmt.is_async and not self._in_async:
+                self._report(
+                    AR_AWAIT_OUTSIDE_ASYNC,
+                    "'غير_متزامن مع' مسموحة داخل دالة غير متزامنة فقط",
+                    stmt,
+                )
             for item in stmt.items:
                 self._visit_expr(item.context_expr, scope)
                 if item.optional_vars is not None:
@@ -346,6 +429,41 @@ class SemanticAnalyzer:
                 self._visit_stmt(item, scope)
         elif isinstance(stmt, A.Import):
             pass
+        elif isinstance(stmt, A.Match):
+            self._visit_expr(stmt.subject, scope)
+            for case in stmt.cases:
+                self._visit_pattern(case.pattern, scope)
+                if case.guard is not None:
+                    self._visit_expr(case.guard, scope)
+                for item in case.body:
+                    self._visit_stmt(item, scope)
+        elif isinstance(stmt, A.Global):
+            for name in stmt.names:
+                if self._module_scope is not None:
+                    # مسموح بإعلان اسم سيُعرَّف لاحقًا في الملف.
+                    pass
+        elif isinstance(stmt, A.Nonlocal):
+            if scope.kind in ("module", "class"):
+                self._report(
+                    AR_NONLOCAL_AT_MODULE,
+                    "'غير_محلي' مسموحة داخل الدوال المتداخلة فقط",
+                    stmt,
+                )
+            else:
+                for name in stmt.names:
+                    outer = self._step_out(scope)
+                    found = False
+                    while outer is not None:
+                        if outer.kind in ("function", "lambda") and name in outer.locals:
+                            found = True
+                            break
+                        outer = self._step_out(outer)
+                    if not found:
+                        self._report(
+                            AR_UNDEFINED_NAME,
+                            f"الاسم '{name}' في 'غير_محلي' غير معرّف في نطاق خارجي",
+                            stmt,
+                        )
         elif isinstance(stmt, A.ImportFrom):
             for alias in stmt.names:
                 if alias.name == "*" and scope.kind != "module":
@@ -354,8 +472,30 @@ class SemanticAnalyzer:
                         "الاستيراد الشامل بـ '*' مسموح فقط على مستوى الملف (خارج الدوال والأصناف)",
                         stmt,
                     )
-        elif isinstance(stmt, (A.Global, A.Nonlocal)):
-            pass
+
+    def _visit_pattern(self, pattern: A.Pattern, scope: Scope):
+        if isinstance(pattern, A.MatchValue):
+            self._visit_expr(pattern.value, scope)
+        elif isinstance(pattern, A.MatchSequence):
+            for p in pattern.patterns:
+                self._visit_pattern(p, scope)
+        elif isinstance(pattern, A.MatchMapping):
+            for key in pattern.keys:
+                self._visit_expr(key, scope)
+            for p in pattern.patterns:
+                self._visit_pattern(p, scope)
+        elif isinstance(pattern, A.MatchClass):
+            self._visit_expr(pattern.cls, scope)
+            for p in pattern.patterns:
+                self._visit_pattern(p, scope)
+            for p in pattern.kwd_patterns:
+                self._visit_pattern(p, scope)
+        elif isinstance(pattern, A.MatchOr):
+            for p in pattern.patterns:
+                self._visit_pattern(p, scope)
+        elif isinstance(pattern, A.MatchAs):
+            if pattern.pattern is not None:
+                self._visit_pattern(pattern.pattern, scope)
 
     def _visit_target(self, target: A.Expr, scope: Scope):
         if isinstance(target, A.Name):
@@ -440,10 +580,17 @@ class SemanticAnalyzer:
             return
         if isinstance(expr, A.NamedExpr):
             self._visit_expr(expr.value, scope)
-            if not self._resolve(expr.target.id, scope):
-                scope.locals.add(expr.target.id)
+            if expr.target.id not in scope.global_names and expr.target.id not in scope.nonlocal_names:
+                if expr.target.id not in scope.locals:
+                    scope.locals.add(expr.target.id)
             return
         if isinstance(expr, A.Await):
+            if not self._in_async:
+                self._report(
+                    AR_AWAIT_OUTSIDE_ASYNC,
+                    "'انتظر' مسموحة داخل دالة غير متزامنة فقط",
+                    expr,
+                )
             self._visit_expr(expr.value, scope)
             return
         if isinstance(expr, A.Yield):
@@ -456,11 +603,30 @@ class SemanticAnalyzer:
             self._visit_comprehension(expr, scope)
             return
         if isinstance(expr, A.Lambda):
+            for param in expr.params:
+                if param.default is not None:
+                    self._visit_expr(param.default, scope)
+            lambda_scope = Scope("lambda", parent=scope)
+            for param in expr.params:
+                lambda_scope.locals.add(param.name)
+            saved_fn, saved_async = self._in_function, self._in_async
+            self._in_function, self._in_async = True, False
+            try:
+                if expr.body is not None:
+                    self._visit_expr(expr.body, lambda_scope)
+            finally:
+                self._in_function, self._in_async = saved_fn, saved_async
             return
 
     def _visit_comprehension(self, expr: A.Expr, scope: Scope):
         comp_scope = Scope("comprehension", parent=scope)
         for idx, gen in enumerate(expr.generators):
+            if gen.is_async and not self._in_async:
+                self._report(
+                    AR_AWAIT_OUTSIDE_ASYNC,
+                    "الفهم غير المتزامن مسموح داخل دالة غير متزامنة فقط",
+                    gen if isinstance(gen, A.Node) else expr,
+                )
             self._visit_expr(gen.iter, scope if idx == 0 else comp_scope)
             self._bind_target(gen.target, comp_scope)
             self._visit_target(gen.target, comp_scope)
