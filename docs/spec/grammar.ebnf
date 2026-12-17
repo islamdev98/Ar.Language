@@ -1,0 +1,220 @@
+(* =====================================================================
+   ar language (ltc) — EBNF Grammar (المرحلة 0 / 1)
+   =====================================================================
+   تصف هذه الوثيقة الصياغة السطحية للغة ar كما يقبلها lexer/parser.
+   الكلمات المحجوزة تُكتب بالعربية (وهي المُطبَّعة: الهمزات/التاء المربوطة/
+   الألف المقصورة/التشكيل لا تؤثر). أسماء المتغيرات لا تُطبَّع.
+
+   ملاحظة: ما بين الأقواس مثل (* if *) هو المعنى القياسي (canonical) الذي
+   تستخدمه المراحل الداخلية، وليس كلمة مكتوبة حرفيًا في كود المستخدم.
+   ===================================================================== *)
+
+(* ---------- المستويات المعجمية ---------- *)
+
+program        = { NEWLINE | statement } EOF ;
+
+(* الكتلة بعد ':' إما جملة بسيطة في نفس السطر أو كتلة مُزاحة *)
+suite          = simple_line
+               | NEWLINE INDENT { NEWLINE | statement } DEDENT ;
+
+(* نهاية الجملة: سطر جديد أو فاصلة منقوطة (؛ أو ;) *)
+statement      = compound_stmt | simple_line ;
+simple_line    = simple_stmt { ";" simple_stmt } NEWLINE ;
+
+compound_stmt  = if_stmt
+               | while_stmt
+               | for_stmt
+               | def_stmt
+               | class_stmt
+               | try_stmt
+               | with_stmt
+               | decorated_stmt ;
+
+(* ---------- الكلمات المحجوزة (عربي → canonical) ----------
+   اذا → if          بينما → while      لكل → for         في → in
+   وإلا/والا → else  دالة/داله → def    فئة/صنف → class
+   ارجع/أرجع → return
+   كسر → break       استمرار → continue تجاوز → pass
+   لاشيء/لا_شيء → None   صحيح → True     خطأ → False
+   و → and           أو/او → or          ليس → not         هو → is
+   حاول → try        امسك → except       أخيراً/أخيرا → finally
+   مع → with         كال → as            انبعث → yield
+   تأكد/تاكد → assert  احذف → del
+   ذاتية → self      كائن_أساسي → super
+   أما الكلمات السياقية التالية فهي NAME عادية يتعرف عليها الـ parser:
+   من، استورد، استخرج.
+   مفاتيح الأصناف/الدوال: منشئ → __init__.
+   ----------------------------------------------------------- *)
+
+(* ---------- الجمل البسيطة ---------- *)
+
+simple_stmt     = assignment
+                | annotated_assign
+                | augmented_assign
+                | return_stmt
+                | pass_stmt
+                | break_stmt
+                | continue_stmt
+                | del_stmt
+                | assert_stmt
+                | import_stmt
+                | expr_stmt ;
+
+(* إسناد مفرد أو متسلسل: أ = ب = ج = قيمة *)
+assignment      = testlist "=" testlist { "=" testlist } ;
+annotated_assign = target ":" type_expr [ "=" testlist ] ;
+augmented_assign = target aug_op testlist ;
+aug_op          = "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "**="
+                | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+
+target          = NAME | attribute | subscript
+                | "(" [ target_list ] ")" | "[" [ target_list ] "]" ;
+target_list     = target { "," target } [ "," ] | "*" target ;
+
+return_stmt     = "ارجع" [ testlist ] ;                   (* return *)
+pass_stmt       = "تجاوز" ;                                (* pass *)
+break_stmt      = "كسر" ;                                  (* break *)
+continue_stmt   = "استمرار" ;                              (* continue *)
+del_stmt        = "احذف" expression { "," expression } ;   (* del *)
+assert_stmt     = "تأكد" expression [ "," expression ] ;   (* assert *)
+expr_stmt       = testlist ;
+
+(* ---------- الاستيراد ---------- *)
+
+import_stmt     = "استورد" module_name [ "كال" NAME ]
+                  { "," module_name [ "كال" NAME ] }
+                | "من" module_name ( "استورد" | "استخرج" ) import_names ;
+module_name     = NAME { "." NAME } ;
+import_names    = "*" | import_name { "," import_name } ;
+import_name     = NAME [ "كال" NAME ] ;
+(* يُترجم اسم المكتبة عبر MODULE_MAP:
+   مكتبة_التطبيقات → tkinter، مكتبة_العشوائية → random ... *)
+
+(* ---------- الجمل المركبة ---------- *)
+
+if_stmt         = "اذا" expression ":" suite { elif_clause } [ else_clause ] ;
+elif_clause     = ( "أو" | "او" | "وإلا" "اذا" ) expression ":" suite ;
+else_clause     = "وإلا" ":" suite ;
+(* "أو"/"او" في بداية السطر بعد if تعني elif، وفي وسط التعبير تعني or. *)
+
+while_stmt      = "بينما" expression ":" suite [ else_clause ] ;
+for_stmt        = "لكل" target_list "في" testlist ":" suite [ else_clause ] ;
+
+def_stmt        = "دالة" NAME "(" [ params ] ")" [ "->" type_expr ] ":" suite ;
+params          = param { "," param } [ "," ] ;
+param           = NAME [ ":" type_expr ] [ "=" expression ]
+                | "*" [ NAME [ ":" type_expr ] ]
+                | "*" ","
+                | "**" NAME [ ":" type_expr ] ;
+(* "دالة منشئ(...)" تُعيَّن تلقائيًا كـ __init__. *)
+
+class_stmt      = ( "فئة" | "صنف" ) NAME [ "(" [ arg_list ] ")" ] ":" suite ;
+
+decorated_stmt  = { "@" expression NEWLINE } ( def_stmt | class_stmt ) ;
+
+try_stmt        = "حاول" ":" suite
+                  { "امسك" [ expression [ "كال" NAME ] ] ":" suite }
+                  [ else_clause [ ":" suite ] ]
+                  [ "أخيراً" ":" suite ] ;
+(* else بعد try تُكتب "وإلا:" مثل else العادية. *)
+
+with_stmt       = "مع" with_item { "," with_item } ":" suite ;
+with_item       = expression [ "كال" target ] ;
+
+(* ---------- التعبيرات ---------- *)
+
+expression      = if_exp ;
+if_exp          = or_expr [ "اذا" or_expr "وإلا" expression ] ;
+(* مثال: أكبر = أ اذا أ > ب وإلا ب  →  أ if أ > ب else ب *)
+
+or_expr         = and_expr { "أو" and_expr } ;
+and_expr        = not_expr { "و" not_expr } ;
+not_expr        = "ليس" not_expr | comparison ;
+comparison      = bitor { comp_op bitor } ;
+comp_op         = "==" | "!=" | "<" | "<=" | ">" | ">="
+                | "في" | "ليس" "في" | "هو" | "هو" "ليس" ;
+bitor           = bitxor { "|" bitxor } ;
+bitxor          = bitand { "^" bitand } ;
+bitand          = shift { "&" shift } ;
+shift           = arith { ( "<<" | ">>" ) arith } ;
+arith           = term { ( "+" | "-" ) term } ;
+term            = unary { ( "*" | "/" | "//" | "%" ) unary } ;
+unary           = ( "+" | "-" | "~" ) unary | power ;
+power           = postfix [ "**" unary ] ;
+postfix         = atom { trailer } ;
+trailer         = "(" [ arg_list ] ")"
+                | "[" subscript "]"
+                | "." ( NAME | KEYWORD ) ;
+arg_list        = arg { "," arg } [ "," ] ;
+arg             = expression
+                | NAME "=" expression
+                | "**" expression
+                | "*" expression
+                | expr_for ; (* مولّد: expr لكل ... *)
+subscript       = [ expression ] ":" [ expression ] [ ":" [ expression ] ]
+                | expression
+                | subscript "," subscript ;
+
+testlist        = star_expr { "," star_expr } [ "," ] ;
+star_expr       = "*" expression | expression ;
+
+assign_expr     = expression [ ":=" expression ] ;  (* مدعوم في الـ lexer؛ غير مستخدم في الجمل حاليًا *)
+
+atom            = NUMBER
+                | STRING { STRING }
+                | NAME
+                | "لاشيء"                         (* None *)
+                | "صحيح" | "خطأ"                  (* True | False *)
+                | "ذاتية" | "كائن_أساسي"          (* self | super *)
+                | "انبعث" [ testlist ]            (* yield *)
+                | "(" [ ")" | testlist | comp_clauses ")" ]
+                | "[" [ "]" | list_items | expr_for "]" ]
+                | "{" [ "}" | dict_items | set_items | dict_comp | set_comp ] "}" ;
+
+list_items      = star_expr { "," star_expr } [ "," ] ;
+dict_items      = dict_item { "," dict_item } [ "," ] ;
+dict_item       = expression ":" expression | "**" expression ;
+set_items       = star_expr { "," star_expr } [ "," ] ;
+
+expr_for        = star_expr comp_clauses ;
+dict_comp       = expression ":" expression comp_clauses ;
+set_comp        = star_expr comp_clauses ;
+comp_clauses    = { "لكل" target_list "في" or_expr { "اذا" or_expr } } ;
+
+(* ---------- التعليقات النوعية (المرحلة 2) ---------- *)
+
+type_expr       = type_atom { ( "|" | "أو" ) type_atom } ;
+type_atom       = NAME [ "[" [ type_expr { "," type_expr } [ "," ] ] "]" ]
+                | "دالة" "(" [ type_expr { "," type_expr } ] ")" [ "->" type_expr ]
+                | "لاشيء"                        (* يتطلب لاشيء/لا_شيء مكتوبة كنوع *)
+                | "(" type_expr ")" ;
+(* أمثلة:
+   عدد، عدد_عشري، نص، منطقي، لاشيء، أي
+   قائمة[عدد]، قاموس[نص، عدد]، مجموعة[نص]
+   عدد | لاشيء   أو   عدد أو لاشيء
+   دالة(عدد, عدد) -> عدد
+   أسماء الأصناف المعرفة في نفس الملف صالحة كنوع. *)
+
+(* ---------- الرموز المعجمية ---------- *)
+
+STRING          = quote_content
+                | [prefix] '"' { char } '"' | [prefix] "'" { char } "'"
+                | [prefix] '"""' ... '"""' | [prefix] "'''" ... "'''" ;
+prefix          = "r" | "f" | "b" | "u" | "rf" | "fr" | "rb" | "br" ;
+(* f-strings تسمح بـ {تعبير}؛ الأقواس داخل النص لا تكسر الإزاحة. *)
+
+NUMBER          = digit { digit | "_" } [ "." digit { digit | "_" } ]
+                  [ ( "e" | "E" ) [ "+" | "-" ] digit { digit | "_" } ]
+                | "0x" hexdigit { hexdigit | "_" }
+                | "0b" bindigit { bindigit | "_" }
+                | "0o" octdigit { octdigit | "_" } ;
+NAME            = (letter | "_") { letter | digit | "_" } ;  (* عربي أو إنجليزي *)
+COMMENT         = "#" { char } ;                                  (* حتى نهاية السطر *)
+
+(* ترقيم عربي مرادف: ، = ,     ؛ = ; *)
+(* استمرار السطر: "\" في نهاية السطر، أو داخل الأقواس () [] {} *)
+
+(* كلمات معاملات عربية (يحوّلها الـ lexer إلى OP بنفس المعنى القياسي):
+   يساوي ==    لا_يساوي !=    أكبر >     أصغر <
+   أكبر_أو_يساوي >=   أصغر_أو_يساوي <=
+   زائد +     ناقص -     ضرب *     قسمة /     باقي %     أس ** *)
